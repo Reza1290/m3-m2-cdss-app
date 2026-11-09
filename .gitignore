@@ -1,0 +1,25 @@
+# CDSS Streamlit Application Gitignore
+# Ignore junctions / symlinks
+data
+weights
+src
+data/
+weights/
+src/
+
+# Python & Streamlit cache
+__pycache__/
+*.py[cod]
+.streamlit/
+*.log
+
+# Checkpoints / large files
+*.pth
+*.pt
+*.onnx
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
