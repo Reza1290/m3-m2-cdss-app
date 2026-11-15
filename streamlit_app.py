@@ -26,7 +26,11 @@ from src.data.fdi_filter import (
     check_fdi_pair_presence,
 )
 from src.data.loader import MedicalVolume, load_volume, validate_spatial_compatibility
-from src.data.preprocessor import extract_mask_guided_roi, crop_window_2d
+from src.data.preprocessor import (
+    extract_mask_guided_roi,
+    extract_arbitrary_sagittal_roi,
+    crop_window_2d,
+)
 from src.explainability.saliency import overlay_heatmap_on_image
 from src.models.ensemble import (
     CLASS_NAMES,
@@ -203,6 +207,20 @@ def main():
         help="Skor keyakinan >= tau akan diterima (Prediction Meets Threshold), sedangkan di bawahnya akan ditandai Review Required.",
     )
 
+    st.sidebar.markdown("---")
+    st.sidebar.header("🔬 Mode Ekstraksi ROI (Ablation Paper)")
+    roi_mode = st.sidebar.radio(
+        "Pilih Model Ekstraksi:",
+        [
+            ("model_b", "Model B: Automatic KD-Tree Mask-Guided (Frozen Baseline)"),
+            ("model_a", "Model A: Multimodal AI / Manual Guided (Tanpa KD-Tree)"),
+            ("compare", "Komparasi Keduanya (Model A vs Model B)"),
+        ],
+        format_func=lambda x: x[1],
+        help="Model B: Ekstraksi deterministik berbasis jarak terdekat permukaan 3D KD-Tree.\nModel A: Ekstraksi visual oleh Multimodal AI / Peneliti tanpa rumus jarak KD-Tree."
+    )
+    roi_mode_key = roi_mode[0]
+
     ensemble, model_backend_status = load_ensemble_pipeline(triage_threshold=triage_threshold)
 
     # ── Main Processing Flow ─────────────────────────────────────────────────
@@ -240,9 +258,9 @@ def main():
         st.info("Ketiadaan mask tidak otomatis membuktikan agenesis klinis; kasus dialihkan ke peninjauan manual.")
         return
 
-    # Execute Mask-Guided ROI extraction
-    with st.spinner("Menghitung D_min via KD-Tree dan mengekstraksi ROI sagital 224x224..."):
-        crop_res = extract_mask_guided_roi(
+    # 1. Execute Model B (Automatic Mask-Guided KD-Tree)
+    with st.spinner("Mengekstraksi ROI Model B (Automatic KD-Tree)..."):
+        crop_res_b = extract_mask_guided_roi(
             cbct_volume=cbct_volume,
             mask_volume=mask_volume,
             m2_fdi=m2_fdi,
@@ -250,25 +268,83 @@ def main():
             crop_size=(224, 224),
         )
 
-    # Display 3D Geometry Metrics
-    st.subheader("1. Bukti Geometris 3D & Pemilihan Irisan Sagital")
-    g_col1, g_col2, g_col3, g_col4 = st.columns(4)
-    with g_col1:
-        st.metric("Jarak Fisik Terdekat (D_min)", f"{crop_res.dmin_mm:.3f} mm")
-    with g_col2:
-        st.metric("Irisan Sagital Terpilih", f"Indeks #{crop_res.sagittal_slice_idx}")
-    with g_col3:
-        st.metric("Titik Pusat Crop (Z, Y, X)", str(crop_res.crop_center_zyx))
-    with g_col4:
-        st.metric(
-            "Cakupan Anatomi (DTAC)",
-            "Lolos (PASS)" if crop_res.coverage_valid else "Rendah (FAIL)",
-            delta=f"M2: {crop_res.m2_roi_pixels}px, M3: {crop_res.m3_roi_pixels}px",
+    # 2. Setup Model A (Multimodal AI / Manual Guided - Tanpa KD-Tree)
+    mask_data = mask_volume.data
+    m2_pts = np.argwhere(mask_data == m2_fdi)
+    m3_pts = np.argwhere(mask_data == m3_fdi)
+    all_pts = np.vstack([m2_pts, m3_pts])
+    center_z_default = int(np.round((all_pts[:, 0].min() + all_pts[:, 0].max()) / 2.0))
+    center_y_default = int(np.round((all_pts[:, 1].min() + all_pts[:, 1].max()) / 2.0))
+    default_slice_a = crop_res_b.sagittal_slice_idx
+
+    crop_res_a = None
+    if roi_mode_key in ("model_a", "compare"):
+        st.sidebar.markdown("##### ⚙️ Pengaturan Irisan Model A")
+        slice_a_input = st.sidebar.slider(
+            "Pilih Irisan Sagital Model A (Tanpa KD-Tree):",
+            min_value=0,
+            max_value=cbct_volume.data.shape[2] - 1,
+            value=int(default_slice_a),
+            help="Irisan sagital yang dipilih secara visual oleh Multimodal AI / klinisi.",
+        )
+        crop_res_a = extract_arbitrary_sagittal_roi(
+            cbct_volume=cbct_volume,
+            mask_volume=mask_volume,
+            m2_fdi=m2_fdi,
+            m3_fdi=m3_fdi,
+            sagittal_slice_idx=slice_a_input,
+            crop_center_zy=(center_z_default, center_y_default),
+            crop_size=(224, 224),
+            method_name="Model A (Multimodal AI)",
         )
 
+    # Active crop result for downstream analysis
+    if roi_mode_key == "model_a":
+        crop_res = crop_res_a
+        active_model_title = "Model A: Multimodal AI / Manual Guided (Tanpa KD-Tree)"
+    elif roi_mode_key == "model_b":
+        crop_res = crop_res_b
+        active_model_title = "Model B: Automatic KD-Tree Mask-Guided (Frozen Baseline)"
+    else:
+        crop_res = crop_res_b  # Default primary for compare
+        active_model_title = "Komparasi Side-by-Side (Model A vs Model B)"
+
+    # Display 3D Geometry Metrics & Ablation Banner
+    st.subheader(f"1. Pemilihan Irisan Sagital: {active_model_title}")
+    
+    if roi_mode_key == "compare":
+        cmp_col1, cmp_col2 = st.columns(2)
+        with cmp_col1:
+            st.markdown("#### 🅰️ Model A (Multimodal / Manual)")
+            st.metric("Irisan Sagital A", f"Slice #{crop_res_a.sagittal_slice_idx}")
+            st.metric("DTAC Model A", "PASS" if crop_res_a.coverage_valid else "FAIL", delta=f"M2: {crop_res_a.m2_roi_pixels}px, M3: {crop_res_a.m3_roi_pixels}px")
+            st.caption("🔍 Diekstrak secara visual tanpa menghitung jarak permukaan KD-Tree.")
+        with cmp_col2:
+            st.markdown("#### 🅱️ Model B (Automatic KD-Tree Frozen)")
+            st.metric("Irisan Sagital B", f"Slice #{crop_res_b.sagittal_slice_idx} (Delta: {abs(crop_res_a.sagittal_slice_idx - crop_res_b.sagittal_slice_idx)} irisan)")
+            st.metric("DTAC Model B", "PASS" if crop_res_b.coverage_valid else "FAIL", delta=f"M2: {crop_res_b.m2_roi_pixels}px, M3: {crop_res_b.m3_roi_pixels}px")
+            st.metric("Jarak Permukaan D_min", f"{crop_res_b.dmin_mm:.3f} mm")
+    else:
+        g_col1, g_col2, g_col3, g_col4 = st.columns(4)
+        with g_col1:
+            if not np.isnan(crop_res.dmin_mm):
+                st.metric("Jarak Fisik Terdekat (D_min)", f"{crop_res.dmin_mm:.3f} mm")
+            else:
+                st.metric("Metode Jarak", "N/A (Visual Inspection)")
+        with g_col2:
+            st.metric("Irisan Sagital Terpilih", f"Indeks #{crop_res.sagittal_slice_idx}")
+        with g_col3:
+            st.metric("Titik Pusat Crop (Z, Y, X)", str(crop_res.crop_center_zyx))
+        with g_col4:
+            st.metric(
+                "Cakupan Anatomi (DTAC)",
+                "Lolos (PASS)" if crop_res.coverage_valid else "Rendah (FAIL)",
+                delta=f"M2: {crop_res.m2_roi_pixels}px, M3: {crop_res.m3_roi_pixels}px",
+            )
+
     st.info(
-        "💡 **Catatan Ilmiah:** Nilai $D_{\\min}$ merupakan petunjuk geometris pendukung, "
-        "bukan penentu tunggal klasifikasi klinis."
+        "💡 **Catatan Ilmiah untuk Paper:** Model B menggunakan rumus KD-Tree deterministik ($D_{\\min}$), "
+        "sedangkan Model A menggunakan pemilihan visual Multimodal AI tanpa rumus jarak permukaan."
     )
 
     # Visual Inspection Tabs
@@ -305,28 +381,48 @@ def main():
     overlay_rgb[m3_bool] = (1.0 - alpha) * real_rgb[m3_bool] + alpha * np.array([0.93, 0.54, 0.21])
 
     with tab_roi:
-        v_col1, v_col2, v_col3 = st.columns(3)
-        with v_col1:
-            st.image(
-                roi_norm,
-                caption=f"1. Citra Asli CBCT (Real ROI)\nIrisan Sagital #{crop_res.sagittal_slice_idx}",
-                clamp=True,
-                use_container_width=True,
-            )
-        with v_col2:
-            st.image(
-                overlay_rgb,
-                caption=f"2. Real CBCT + Mask Overlay\nM2 {m2_fdi} (Biru) & M3 {m3_fdi} (Oranye)",
-                clamp=True,
-                use_container_width=True,
-            )
-        with v_col3:
-            st.image(
-                pure_mask_rgb,
-                caption=f"3. Mask Segmentasi (Pure Mask)\nM2 {m2_fdi} & M3 {m3_fdi}",
-                clamp=True,
-                use_container_width=True,
-            )
+        if roi_mode_key == "compare" and crop_res_a is not None:
+            st.markdown("#### ⚖️ Komparasi Tambalan ROI: Model A (Tanpa KD-Tree) vs Model B (Automatic KD-Tree)")
+            c1, c2, c3, c4 = st.columns(4)
+            # Model A
+            roi_a_disp = crop_res_a.roi_image
+            norm_a = (roi_a_disp - roi_a_disp.min()) / (roi_a_disp.max() - roi_a_disp.min() + 1e-7) if roi_a_disp.max() > roi_a_disp.min() else np.zeros_like(roi_a_disp)
+            ov_a = make_overlay(norm_a, crop_res_a.roi_mask, m2_fdi, m3_fdi)
+            with c1:
+                st.image(norm_a, caption=f"Model A (Raw CBCT)\nIrisan Sagital #{crop_res_a.sagittal_slice_idx}", clamp=True, use_container_width=True)
+            with c2:
+                st.image(ov_a, caption=f"Model A (Mask Overlay)\nDTAC: {'PASS' if crop_res_a.coverage_valid else 'FAIL'}", clamp=True, use_container_width=True)
+            # Model B
+            roi_b_disp = crop_res_b.roi_image
+            norm_b = (roi_b_disp - roi_b_disp.min()) / (roi_b_disp.max() - roi_b_disp.min() + 1e-7) if roi_b_disp.max() > roi_b_disp.min() else np.zeros_like(roi_b_disp)
+            ov_b = make_overlay(norm_b, crop_res_b.roi_mask, m2_fdi, m3_fdi)
+            with c3:
+                st.image(norm_b, caption=f"Model B (Raw CBCT)\nIrisan Sagital #{crop_res_b.sagittal_slice_idx}", clamp=True, use_container_width=True)
+            with c4:
+                st.image(ov_b, caption=f"Model B (Mask Overlay)\nD_min={crop_res_b.dmin_mm:.2f}mm", clamp=True, use_container_width=True)
+        else:
+            v_col1, v_col2, v_col3 = st.columns(3)
+            with v_col1:
+                st.image(
+                    roi_norm,
+                    caption=f"1. Citra Asli CBCT (Real ROI)\nIrisan Sagital #{crop_res.sagittal_slice_idx}",
+                    clamp=True,
+                    use_container_width=True,
+                )
+            with v_col2:
+                st.image(
+                    overlay_rgb,
+                    caption=f"2. Real CBCT + Mask Overlay\nM2 {m2_fdi} (Biru) & M3 {m3_fdi} (Oranye)",
+                    clamp=True,
+                    use_container_width=True,
+                )
+            with v_col3:
+                st.image(
+                    pure_mask_rgb,
+                    caption=f"3. Mask Segmentasi (Pure Mask)\nM2 {m2_fdi} & M3 {m3_fdi}",
+                    clamp=True,
+                    use_container_width=True,
+                )
 
     with tab_mpr:
         st.markdown("#### 📐 Rekonstruksi Multiplanar Ortoradiografis (Tri-Planar MPR)")
