@@ -49,14 +49,46 @@ st.set_page_config(
 )
 
 
+def draw_fdi_labels(
+    rgb: np.ndarray,
+    mask_slice: np.ndarray,
+    m2_fdi: int,
+    m3_fdi: int,
+) -> np.ndarray:
+    """Draw FDI tooth numbers at each tooth mask centroid for clear identification."""
+    out_u8 = (np.clip(rgb, 0.0, 1.0) * 255).astype(np.uint8).copy()
+    h, w = out_u8.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = max(0.38, min(0.75, h / 480.0))
+    thickness = 1 if h <= 256 else 2
+
+    for fdi_val, bg_color in [(m2_fdi, (31, 107, 184)), (m3_fdi, (199, 92, 20))]:
+        ys, xs = np.where(mask_slice == fdi_val)
+        if len(ys) == 0:
+            continue
+        cx, cy = int(np.mean(xs)), int(np.mean(ys))
+        label = str(fdi_val)
+        (tw, th), _ = cv2.getTextSize(label, font, font_scale, thickness)
+
+        tx = int(np.clip(cx - tw // 2, 3, max(3, w - tw - 5)))
+        ty = int(np.clip(cy + th // 2, th + 5, max(th + 5, h - 5)))
+
+        pad = 2
+        cv2.rectangle(out_u8, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), bg_color, -1)
+        cv2.putText(out_u8, label, (tx, ty), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+    return out_u8.astype(np.float32) / 255.0
+
+
 def make_overlay(
     raw_slice: np.ndarray,
     mask_slice: np.ndarray,
     m2_fdi: int,
     m3_fdi: int,
     alpha: float = 0.40,
+    show_fdi_labels: bool = True,
 ) -> np.ndarray:
-    """Blend color-coded tooth masks semi-transparently over raw grayscale CBCT slice."""
+    """Blend color-coded tooth masks semi-transparently over raw grayscale CBCT slice with optional FDI labels."""
     r_min, r_max = raw_slice.min(), raw_slice.max()
     if r_max > r_min:
         norm = (raw_slice - r_min) / (r_max - r_min + 1e-7)
@@ -68,7 +100,9 @@ def make_overlay(
     m3_b = (mask_slice == m3_fdi)
     rgb[m2_b] = (1.0 - alpha) * rgb[m2_b] + alpha * np.array([0.26, 0.60, 0.88])
     rgb[m3_b] = (1.0 - alpha) * rgb[m3_b] + alpha * np.array([0.93, 0.54, 0.21])
-    return rgb
+    if show_fdi_labels:
+        return draw_fdi_labels(rgb, mask_slice, m2_fdi, m3_fdi)
+    return np.clip(rgb, 0.0, 1.0).astype(np.float32)
 
 
 @st.cache_resource
@@ -349,6 +383,7 @@ def main():
 
     # Visual Inspection Tabs
     st.subheader("2. Inspeksi Citra Dua Dimensi & Rekonstruksi Multiplanar (MPR)")
+    show_fdi_overlay = st.checkbox("Tampilkan Nomor FDI pada Mask", value=True, key="cdss_show_fdi")
     tab_roi, tab_mpr, tab_slice, tab_saliency = st.tabs([
         "🖼️ Tambalan ROI & Mask Overlay",
         "📐 Rekonstruksi Multiplanar (Tri-Planar MPR)",
@@ -371,14 +406,11 @@ def main():
     pure_mask_rgb = np.zeros((224, 224, 3), dtype=np.float32)
     pure_mask_rgb[mask_roi == m2_fdi] = [0.26, 0.60, 0.88]  # Dodger Blue
     pure_mask_rgb[mask_roi == m3_fdi] = [0.93, 0.54, 0.21]  # Orange Coral
+    if show_fdi_overlay:
+        pure_mask_rgb = draw_fdi_labels(pure_mask_rgb, mask_roi, m2_fdi, m3_fdi)
 
     # 3. Real CBCT + Mask Overlay (Semi-transparent Alpha Blend)
-    overlay_rgb = real_rgb.copy()
-    m2_bool = (mask_roi == m2_fdi)
-    m3_bool = (mask_roi == m3_fdi)
-    alpha = 0.40
-    overlay_rgb[m2_bool] = (1.0 - alpha) * real_rgb[m2_bool] + alpha * np.array([0.26, 0.60, 0.88])
-    overlay_rgb[m3_bool] = (1.0 - alpha) * real_rgb[m3_bool] + alpha * np.array([0.93, 0.54, 0.21])
+    overlay_rgb = make_overlay(roi_norm, mask_roi, m2_fdi, m3_fdi, alpha=0.40, show_fdi_labels=show_fdi_overlay)
 
     with tab_roi:
         if roi_mode_key == "compare" and crop_res_a is not None:
@@ -387,7 +419,7 @@ def main():
             # Model A
             roi_a_disp = crop_res_a.roi_image
             norm_a = (roi_a_disp - roi_a_disp.min()) / (roi_a_disp.max() - roi_a_disp.min() + 1e-7) if roi_a_disp.max() > roi_a_disp.min() else np.zeros_like(roi_a_disp)
-            ov_a = make_overlay(norm_a, crop_res_a.roi_mask, m2_fdi, m3_fdi)
+            ov_a = make_overlay(norm_a, crop_res_a.roi_mask, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
             with c1:
                 st.image(norm_a, caption=f"Model A (Raw CBCT)\nIrisan Sagital #{crop_res_a.sagittal_slice_idx}", clamp=True, use_container_width=True)
             with c2:
@@ -395,7 +427,7 @@ def main():
             # Model B
             roi_b_disp = crop_res_b.roi_image
             norm_b = (roi_b_disp - roi_b_disp.min()) / (roi_b_disp.max() - roi_b_disp.min() + 1e-7) if roi_b_disp.max() > roi_b_disp.min() else np.zeros_like(roi_b_disp)
-            ov_b = make_overlay(norm_b, crop_res_b.roi_mask, m2_fdi, m3_fdi)
+            ov_b = make_overlay(norm_b, crop_res_b.roi_mask, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
             with c3:
                 st.image(norm_b, caption=f"Model B (Raw CBCT)\nIrisan Sagital #{crop_res_b.sagittal_slice_idx}", clamp=True, use_container_width=True)
             with c4:
@@ -452,10 +484,10 @@ def main():
             if mpr_mode.startswith("Fokus"):
                 sag_r_patch, _ = crop_window_2d(sag_raw_full, (cz_def, cy_def), (224, 224))
                 sag_m_patch, _ = crop_window_2d(sag_mask_full, (cz_def, cy_def), (224, 224))
-                sag_img = make_overlay(sag_r_patch, sag_m_patch, m2_fdi, m3_fdi)
+                sag_img = make_overlay(sag_r_patch, sag_m_patch, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
                 st.image(sag_img, caption=f"Sagital ROI 224×224 (X={s_idx})", clamp=True, use_container_width=True)
             else:
-                sag_img = make_overlay(sag_raw_full, sag_mask_full, m2_fdi, m3_fdi)
+                sag_img = make_overlay(sag_raw_full, sag_mask_full, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
                 st.image(sag_img, caption=f"Sagital Utuh (X={s_idx})", clamp=True, use_container_width=True)
 
         with col_cor:
@@ -467,10 +499,10 @@ def main():
             if mpr_mode.startswith("Fokus"):
                 cor_r_patch, _ = crop_window_2d(cor_raw_full, (cz_def, cx_def), (224, 224))
                 cor_m_patch, _ = crop_window_2d(cor_mask_full, (cz_def, cx_def), (224, 224))
-                cor_img = make_overlay(cor_r_patch, cor_m_patch, m2_fdi, m3_fdi)
+                cor_img = make_overlay(cor_r_patch, cor_m_patch, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
                 st.image(cor_img, caption=f"Koronal ROI 224×224 (Y={c_idx})", clamp=True, use_container_width=True)
             else:
-                cor_img = make_overlay(cor_raw_full, cor_mask_full, m2_fdi, m3_fdi)
+                cor_img = make_overlay(cor_raw_full, cor_mask_full, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
                 st.image(cor_img, caption=f"Koronal Utuh (Y={c_idx})", clamp=True, use_container_width=True)
 
         with col_ax:
@@ -482,10 +514,10 @@ def main():
             if mpr_mode.startswith("Fokus"):
                 ax_r_patch, _ = crop_window_2d(ax_raw_full, (cy_def, cx_def), (224, 224))
                 ax_m_patch, _ = crop_window_2d(ax_mask_full, (cy_def, cx_def), (224, 224))
-                ax_img = make_overlay(ax_r_patch, ax_m_patch, m2_fdi, m3_fdi)
+                ax_img = make_overlay(ax_r_patch, ax_m_patch, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
                 st.image(ax_img, caption=f"Aksial ROI 224×224 (Z={a_idx})", clamp=True, use_container_width=True)
             else:
-                ax_img = make_overlay(ax_raw_full, ax_mask_full, m2_fdi, m3_fdi)
+                ax_img = make_overlay(ax_raw_full, ax_mask_full, m2_fdi, m3_fdi, show_fdi_labels=show_fdi_overlay)
                 st.image(ax_img, caption=f"Aksial Utuh (Z={a_idx})", clamp=True, use_container_width=True)
 
     with tab_slice:
