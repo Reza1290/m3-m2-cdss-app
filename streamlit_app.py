@@ -55,14 +55,16 @@ def draw_fdi_labels(
     m2_fdi: int,
     m3_fdi: int,
 ) -> np.ndarray:
-    """Draw FDI tooth numbers at each tooth mask centroid for clear identification."""
+    """Draw yellow arrow + FDI tooth number pointing to each tooth mask centroid."""
     out_u8 = (np.clip(rgb, 0.0, 1.0) * 255).astype(np.uint8).copy()
     h, w = out_u8.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = max(0.38, min(0.75, h / 480.0))
+    font_scale = max(0.45, min(0.85, h / 420.0))
     thickness = 1 if h <= 256 else 2
+    yellow = (255, 230, 0)
+    offset_len = max(24, int(min(h, w) * 0.16))
 
-    for fdi_val, bg_color in [(m2_fdi, (31, 107, 184)), (m3_fdi, (199, 92, 20))]:
+    for fdi_val, (dx, dy) in [(m2_fdi, (-0.85, -0.75)), (m3_fdi, (0.75, -0.85))]:
         ys, xs = np.where(mask_slice == fdi_val)
         if len(ys) == 0:
             continue
@@ -70,12 +72,17 @@ def draw_fdi_labels(
         label = str(fdi_val)
         (tw, th), _ = cv2.getTextSize(label, font, font_scale, thickness)
 
-        tx = int(np.clip(cx - tw // 2, 3, max(3, w - tw - 5)))
-        ty = int(np.clip(cy + th // 2, th + 5, max(th + 5, h - 5)))
+        tx = int(np.clip(cx + dx * offset_len - tw // 2, 4, max(4, w - tw - 6)))
+        ty = int(np.clip(cy + dy * offset_len + th // 2, th + 6, max(th + 6, h - 6)))
+        if abs(tx - cx) < 12 and abs(ty - cy) < 12:
+            tx = int(np.clip(cx - dx * offset_len - tw // 2, 4, max(4, w - tw - 6)))
+            ty = int(np.clip(cy - dy * offset_len + th // 2, th + 6, max(th + 6, h - 6)))
 
-        pad = 2
-        cv2.rectangle(out_u8, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), bg_color, -1)
-        cv2.putText(out_u8, label, (tx, ty), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+        ax0, ay0 = tx + tw // 2, ty - th // 2
+        cv2.arrowedLine(out_u8, (ax0, ay0), (cx, cy), (0, 0, 0), thickness + 2, cv2.LINE_AA, tipLength=0.28)
+        cv2.arrowedLine(out_u8, (ax0, ay0), (cx, cy), yellow, thickness, cv2.LINE_AA, tipLength=0.28)
+        cv2.putText(out_u8, label, (tx, ty), font, font_scale, (0, 0, 0), thickness + 2, cv2.LINE_AA)
+        cv2.putText(out_u8, label, (tx, ty), font, font_scale, yellow, thickness, cv2.LINE_AA)
 
     return out_u8.astype(np.float32) / 255.0
 
